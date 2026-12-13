@@ -1,6 +1,9 @@
 // Copyright 2025–2026 Skip
 import XCTest
 import Foundation
+#if !SKIP
+import CoreBluetooth
+#endif
 @testable import SkipBluetooth
 
 final class BluetoothLogicTests: XCTestCase {
