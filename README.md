@@ -75,6 +75,39 @@ Here is a list of all such currently-available functions and their corresponding
 | `func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: (any Error)?)` | `// SKIP DECLARE: override fun peripheralDidUpdateNotificationStateFor(peripheral: CBPeripheral, didUpdateNotificationStateFor: CBCharacteristic, error: Error?)`
 | `func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: (any Error)?)` | `// SKIP DECLARE: override fun peripheralDidDiscoverCharacteristicsFor(peripheral: CBPeripheral, didDiscoverCharacteristicsFor: CBService, error: Error?)` |
 
+### Using SkipBluetooth from a Fuse (native) module
+
+In a Skip Fuse module the delegates are Swift protocols that Skip generates from the Kotlin API, so
+a delegate that is compiled for Android has to use the Kotlin-compatible names from the tables above
+(and, since the generated protocols have no default implementations, has to implement every method of the protocol).
+The `CoreBluetooth` names keep working on iOS, so the delegate methods that differ are wrapped in `#if os(Android)`:
+
+```swift
+final class Heart: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    func centralManagerDidUpdateState(_ central: CBCentralManager) { }
+
+    #if os(Android)
+    func centralManagerDidConnect(central: CBCentralManager, peripheral: CBPeripheral) { didConnect(peripheral) }
+    func centralManagerDidDisconnectPeripheral(_ central: CBCentralManager, peripheral: CBPeripheral, error: (any Error)?) { }
+    func peripheralDidUpdateValueFor(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: (any Error)?) { }
+    #else
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) { didConnect(peripheral) }
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: (any Error)?) { }
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: (any Error)?) { }
+    #endif
+}
+```
+
+### Differences from CoreBluetooth on Android
+
+- Android allows a single outstanding GATT operation per connection. `discoverServices`, `readValue`, `writeValue` and `setNotifyValue` are queued and run one at a time, so they can be called back to back like on iOS.
+- A `CBCentralManager` can have several peripherals connected at the same time.
+- A scan reports each peripheral once unless `CBCentralManagerScanOptionAllowDuplicatesKey` is set, and scanning for several services filters on all of them. If the system cannot start a scan, `CBCentralManager.scanFailedHandler` is called with the `ScanCallback.SCAN_FAILED_*` code.
+- The same `CBPeripheral` object is returned for every scan result of a device, so a `delegate` can be set before connecting. `retrievePeripherals(withIdentifiers:)` only knows peripherals that this manager has discovered.
+- Disconnecting through `cancelPeripheralConnection` calls `centralManagerDidDisconnectPeripheral` without an error. A connection that is lost calls it with an error, and a connection that could not be set up calls `centralManager(_:didFailToConnect:error:)`. The GATT connection is always closed.
+- `CBUUID(string:)` accepts 16-bit (`"180D"`) and 32-bit UUID strings, and `uuidString` returns the short form for them.
+- `setNotifyValue` uses indications for characteristics that only support those.
+
 ### Asking for Permissions
 
 Bluetooth requires permissions for both IOS and Kotlin, so you must add the following to your Info.plist file:

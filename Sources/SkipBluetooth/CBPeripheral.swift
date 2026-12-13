@@ -5,7 +5,7 @@ import Foundation
 #if SKIP
 import android.bluetooth.le.__
 import android.bluetooth.__
-import android.bluetooth.BluetoothGattCallback
+import android.content.Context
 
 public enum CBPeripheralState : Int, @unchecked Sendable {
     case disconnected = 0
@@ -22,10 +22,6 @@ public enum CBCharacteristicWriteType : Int, @unchecked Sendable {
 extension ScanResult {
     internal var advertisementData: [String: Any] {
         parseAdvertisementData()
-    }
-
-    internal func toPeripheral() -> CBPeripheral {
-        return CBPeripheral(result: self)
     }
 
     /// Maps the `ScanResult` to `advertisementData` expected from a scan response
@@ -67,52 +63,69 @@ extension ScanResult {
 open class CBPeripheral: CBPeer {
     private var _name: String?
     private var _address: String?
-    private let stateWatcher = PeripheralStateWatcher { self.state = $0 }
 
-    private var gattDelegate: BleGattCallback?
+    /// Receives the GATT callbacks of this peripheral's connection.
+    internal let gattCallback: BleGattCallback
+
+    /// Android allows a single outstanding GATT operation per connection, so they are executed one at a time.
+    internal let operations = GattOperationQueue()
 
     internal let device: BluetoothDevice?
 
-    /// Enables us to connect to this peripheral with the underlying Kotlin API
-    internal let gatt: BluetoothGatt?
+    /// The GATT connection, which exists from `connect` until the connection is closed again.
+    internal var gatt: BluetoothGatt? = nil
 
-    internal init(result: ScanResult) {
-        super.init(macAddress: result.device.address)
-        self._name = result.scanRecord?.deviceName
-        self._address = result.device.address
-        self.device = result.device
+    /// True from `cancelPeripheralConnection` until the connection is closed, to tell a requested disconnect from a lost one.
+    internal var disconnectRequested = false
 
-        // Although we can get the `BluetoothDevice` from the `ScanResult`
-        // we choose not to because in CoreBluetooth we some APIs aren't
-        // available until we connect to the device, e.g. `discoverServices`
-        self.gatt = nil
+    internal init(device: BluetoothDevice, name: String?, central: CBCentralManager) {
+        gattCallback = BleGattCallback(central: central)
+        super.init(macAddress: device.address)
+        self._name = name ?? device.name
+        self._address = device.address
+        self.device = device
+        gattCallback.peripheral = self
     }
 
-    internal init(gatt: BluetoothGatt, gattDelegate: BleGattCallback) {
-        super.init(macAddress: gatt.device.address)
-        self._name = gatt.device.name
-        self._address = gatt.device.address
-        self.device = gatt.device
-        gattDelegate.peripheral = self
-
-        self.gattDelegate = gattDelegate
-        self.gatt = gatt
-    }
-
-    open var delegate: (any CBPeripheralDelegate)? {
-        get {
-            gattDelegate?.peripheralDelegate
-        } set {
-            gattDelegate?.peripheralDelegate = newValue
-        }
-    }
+    /// The delegate can be set at any time, including before the peripheral is connected.
+    open var delegate: (any CBPeripheralDelegate)?
 
     open var name: String? { _name }
     open var address: String? { _address }
     open private(set) var state: CBPeripheralState = CBPeripheralState.disconnected
 
     open var services: [CBService]? {
-        gattDelegate?.services
+        gattCallback.services
+    }
+
+    internal func updateName(_ name: String?) {
+        if let name = name {
+            _name = name
+        }
+    }
+
+    internal func updateState(_ state: CBPeripheralState) {
+        self.state = state
+    }
+
+    /// Starts the GATT connection. Does nothing when the peripheral is already connecting or connected.
+    internal func connect(context: Context) {
+        guard state == CBPeripheralState.disconnected else {
+            logger.debug("CBPeripheral.connect: Already connecting or connected")
+            return
+        }
+        disconnectRequested = false
+        state = CBPeripheralState.connecting
+        gatt = device?.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    /// Requests a disconnect. The connection is closed, and the delegate informed, once the system reports it.
+    internal func disconnect() {
+        guard let gatt = gatt else {
+            return
+        }
+        disconnectRequested = true
+        gatt.disconnect()
     }
 
     @available(*, unavailable)
@@ -125,14 +138,18 @@ open class CBPeripheral: CBPeer {
     open func readRSSI() {}
 
     open func discoverServices(_ serviceUUIDs: [CBUUID]?) {
-        guard hasPermission(android.Manifest.permission.BLUETOOTH) else {
-            logger.debug("CBPeripheral.discoverService: Missing permissions")
+        guard hasPermission(android.Manifest.permission.BLUETOOTH_CONNECT) else {
+            logger.error("CBPeripheral.discoverServices: Missing BLUETOOTH_CONNECT permission.")
+            return
         }
 
-        // TODO: Filter services in callback
-
-        logger.debug("CBPeripheral.discoverService: discovering services...")
-        gatt?.discoverServices();
+        logger.debug("CBPeripheral.discoverServices: discovering services...")
+        operations.enqueue(start: {
+            self.gattCallback.serviceFilter = serviceUUIDs
+            return self.gatt?.discoverServices() ?? false
+        }, didFailToStart: {
+            self.delegate?.peripheral(self, self.operationError("Failed to start service discovery"))
+        })
     }
 
     @available(*, unavailable)
@@ -140,44 +157,69 @@ open class CBPeripheral: CBPeer {
 
     open func discoverCharacteristics(_ characteristicUUIDs: [CBUUID]?, for service: CBService) {
         service.setCharacteristicFilter(characteristicUUIDs)
-        delegate?.peripheralDidDiscoverCharacteristicsFor(self, didDiscoverCharacteristicsFor: service, error: nil)
+        delegate?.peripheralDidDiscoverCharacteristicsFor(self, service, nil)
     }
 
     open func readValue(for characteristic: CBCharacteristic) {
-        gatt?.readCharacteristic(characteristic.kotlin())
+        operations.enqueue(start: {
+            return self.gatt?.readCharacteristic(characteristic.kotlin()) ?? false
+        }, didFailToStart: {
+            self.delegate?.peripheralDidUpdateValueFor(self, characteristic, self.operationError("Failed to start reading the characteristic"))
+        })
     }
 
     @available(*, unavailable)
     open func maximumWriteValueLength(for type: CBCharacteristicWriteType) -> Int { fatalError() }
 
     open func writeValue(_ data: Data, for characteristic: CBCharacteristic, type: CBCharacteristicWriteType) {
-        logger.debug("CBPeripheral.writeValue: Writing packet:")
-        logger.debug("CBPeripheral.writeValue: UUID is \(characteristic.uuid.uuidString)")
-        logger.debug("CBPeripheral.writeValue: Data is \(data.base64EncodedString())")
-        logger.debug("CBPeripheral.writeValue: Type is \(type)")
-        gatt?.writeCharacteristic(characteristic.kotlin(), data.kotlin(), type.rawValue)
+        logger.debug("CBPeripheral.writeValue: Writing \(data.count) bytes to \(characteristic.uuid.uuidString) with type \(type)")
+        operations.enqueue(start: {
+            self.gattCallback.pendingWriteWithoutResponse = (type == CBCharacteristicWriteType.withoutResponse)
+            let status = self.gatt?.writeCharacteristic(characteristic.kotlin(), data.kotlin(), type.rawValue) ?? -1
+            return status == BluetoothStatusCodes.SUCCESS
+        }, didFailToStart: {
+            self.gattCallback.pendingWriteWithoutResponse = false
+            self.delegate?.peripheralDidWriteValueFor(self, characteristic, self.operationError("Failed to start writing the characteristic"))
+        })
     }
 
     open func setNotifyValue(_ enabled: Bool, for characteristic: CBCharacteristic) {
         guard let gatt = gatt else {
-            logger.error("CBPeripheral.setNotifyValue: `gatt` is null which should never happen.")
+            logger.error("CBPeripheral.setNotifyValue: Not connected.")
             return
         }
 
-        guard gatt.setCharacteristicNotification(characteristic.kotlin(), enabled) ?? false else {
+        guard gatt.setCharacteristicNotification(characteristic.kotlin(), enabled) else {
             logger.warning("CBPeripheral.setNotifyValue: Failed to setup characteristic subscription")
+            delegate?.peripheralDidUpdateNotificationStateFor(self, characteristic, operationError("Failed to set up the characteristic subscription"))
             return
         }
 
         guard let descriptor = characteristic.kotlin().getDescriptor(java.util.UUID.fromString(CCCD)) else {
             logger.warning("CBPeripheral.setNotifyValue: Failed to find notification descriptor")
+            delegate?.peripheralDidUpdateNotificationStateFor(self, characteristic, operationError("The characteristic has no client configuration descriptor"))
             return
         }
 
-        characteristic.kotlin().setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-        let value = enabled ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE : BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        // Like CoreBluetooth, prefer notifications and fall back to indications for characteristics that only support those.
+        let properties = characteristic.kotlin().properties
+        let useNotification = (properties & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+        let value: ByteArray
+        if !enabled {
+            value = BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        } else if useNotification {
+            value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        } else {
+            value = BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+        }
 
-        gatt.writeDescriptor(descriptor, value);
+        operations.enqueue(start: {
+            self.gattCallback.pendingNotifyEnabled = enabled
+            let status = self.gatt?.writeDescriptor(descriptor, value) ?? -1
+            return status == BluetoothStatusCodes.SUCCESS
+        }, didFailToStart: {
+            self.delegate?.peripheralDidUpdateNotificationStateFor(self, characteristic, self.operationError("Failed to start writing the client configuration descriptor"))
+        })
     }
 
     @available(*, unavailable)
@@ -191,33 +233,8 @@ open class CBPeripheral: CBPeer {
     @available(*, unavailable)
     open func openL2CAPChannel(_ PSM: CBL2CAPPSM) {}
 
-    private class PeripheralStateWatcher: BluetoothGattCallback {
-        private let completion: (CBPeripheralState) -> Void
-
-        init(completion: @escaping (CBPeripheralState) -> Void) {
-            self.completion = completion
-        }
-
-        override func onConnectionStateChange(gatt: BluetoothGatt, state: Int, newState: Int) {
-            switch (newState) {
-            case BluetoothProfile.STATE_DISCONNECTED:
-                logger.debug("CBPeripheral: Device disconnected")
-                completion(CBPeripheralState.disconnected)
-                break
-            case BluetoothProfile.STATE_CONNECTING:
-                logger.debug("CBPeripheral: Device connecting")
-                completion(CBPeripheralState.connecting)
-                break
-            case BluetoothProfile.STATE_CONNECTED:
-                logger.debug("CBPeripheral: Device connected")
-                completion(CBPeripheralState.connected)
-                break
-            case BluetoothProfile.STATE_DISCONNECTING:
-                logger.debug("CBPeripheral: Device disconnecting")
-                completion(CBPeripheralState.disconnecting)
-                break
-            }
-        }
+    private func operationError(_ message: String) -> Error {
+        return NSError(domain: "skip.bluetooth", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }
 
