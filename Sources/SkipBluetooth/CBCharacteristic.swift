@@ -83,6 +83,41 @@ open class CBCharacteristic : CBAttribute {
     internal func setIsNotifying(to isNotifying: Boolean) {
         self.isNotifying = isNotifying
     }
+
+    /// Stores the most recent value that was read from, or notified by, the peripheral.
+    internal func setValue(_ value: Data?) {
+        _value = value
+    }
+}
+
+/// Hands out one `CBCharacteristic` per underlying GATT characteristic of a connection, so that the object a caller
+/// holds on to is the same one that later receives updated values and notification state (as with `CoreBluetooth`).
+internal class CharacteristicStore {
+    private let lock = NSLock()
+    private var characteristics: [Int: CBCharacteristic] = [:]
+
+    internal init() {
+    }
+
+    /// Returns the `CBCharacteristic` that wraps `platformValue`, creating it on first use.
+    internal func characteristic(for platformValue: BluetoothGattCharacteristic) -> CBCharacteristic {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = platformValue.instanceId
+        if let existing = characteristics[key] {
+            return existing
+        }
+        let created = CBCharacteristic(platformValue: platformValue)
+        characteristics[key] = created
+        return created
+    }
+
+    /// Forgets every characteristic, e.g. after a disconnect.
+    internal func removeAll() {
+        lock.lock()
+        characteristics.removeAll()
+        lock.unlock()
+    }
 }
 
 extension CBCharacteristic: KotlinConverting<android.bluetooth.BluetoothGattCharacteristic> {
