@@ -1,5 +1,4 @@
 // Copyright 2023–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 
@@ -24,29 +23,34 @@ public enum CBConnectionEvent: Int, @unchecked Sendable {
 
 open class CBCentralManager: CBManager {
     private let scanDelegate = BleScanCallback(central: self)
-    private let gattDelegate = BleGattCallback(central: self)
 
     private lazy var bondingReceiver: BondCallback! = BondCallback { device in
-        tryConnect(to: device)
+        reconnectBondedDevice(device)
     }
 
-    // TODO: Allow multiple connections at a time
-    private var pendingGatts: BluetoothGatt?
+    /// Every peripheral seen by this manager, by Bluetooth address. A scan result for a known address
+    /// returns the same `CBPeripheral` again, so delegates and state stay with the object the app holds on to.
+    private let peripheralsLock = NSLock()
+    private var knownPeripherals: [String: CBPeripheral] = [:]
 
     private var scanner: BluetoothLeScanner? {
         adapter?.getBluetoothLeScanner()
     }
 
     public var delegate: (any CBCentralManagerDelegate)? {
-        get {
-            gattDelegate.centralManagerDelegate
-        } set {
-            scanDelegate.delegate = newValue
-            gattDelegate.centralManagerDelegate = newValue
+        didSet {
+            delegate?.centralManagerDidUpdateState(self)
         }
     }
 
-    public var isScanning: Bool { adapter?.isDiscovering() ?? false }
+    /// Called when the system could not start or continue a scan, with one of the `ScanCallback.SCAN_FAILED_*` error codes.
+    ///
+    /// `CoreBluetooth` has no equivalent: a scan that fails there simply never reports peripherals.
+    public var scanFailedHandler: ((Int) -> Void)?
+
+    private var scanning = false
+
+    public var isScanning: Bool { scanning }
 
     public convenience init() {
         super.init()
@@ -56,7 +60,7 @@ open class CBCentralManager: CBManager {
         }
 
         bondingReceiver = BondCallback { device in
-            tryConnect(to: device)
+            reconnectBondedDevice(device)
         }
 
         let filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
@@ -75,74 +79,121 @@ open class CBCentralManager: CBManager {
             logger.error("CBCentralManager.scanForPeripherals: Missing BLUETOOTH_SCAN permission.")
             return
         }
-
-        let settingsBuilder = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
-            .setCallbackType(ScanSettings.CALLBACK_TYPE_FIRST_MATCH)
-        let filterBuilder = ScanFilter.Builder()
-
-        if let serviceUUIDs = serviceUUIDs {
-            for uuid in serviceUUIDs {
-                filterBuilder.setServiceUuid(ParcelUuid(uuid.kotlin()))
-            }
+        guard let scanner = scanner else {
+            logger.error("CBCentralManager.scanForPeripherals: Bluetooth is not available.")
+            return
         }
 
-        if let isDuplicate = options?[CBCentralManagerScanOptionAllowDuplicatesKey] as? Bool {
-            settingsBuilder.setCallbackType(
-                isDuplicate ? ScanSettings.CALLBACK_TYPE_ALL_MATCHES : ScanSettings.CALLBACK_TYPE_FIRST_MATCH
-            )
+        if scanning {
+            scanner.stopScan(scanDelegate)
+        }
+
+        // `CALLBACK_TYPE_FIRST_MATCH` needs hardware offloaded filtering, which not every device has (the scan
+        // then fails right away), so always ask for all matches and drop repeated results here if needed.
+        let settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .build()
+
+        // A filter has room for a single service UUID, so a scan for several services needs a filter for each
+        let scanFilters = mutableListOf<ScanFilter>()
+        for uuid in serviceUUIDs ?? [] {
+            scanFilters.add(ScanFilter.Builder().setServiceUuid(ParcelUuid(uuid.kotlin())).build())
         }
 
         // SKIP NOWARN
         if let uuids = options?[CBCentralManagerScanOptionSolicitedServiceUUIDsKey] as? [CBUUID] {
             for uuid in uuids {
-                filterBuilder.setServiceSolicitationUuid(ParcelUuid(uuid.kotlin()))
+                scanFilters.add(ScanFilter.Builder().setServiceSolicitationUuid(ParcelUuid(uuid.kotlin())).build())
             }
         }
 
-        let settings = settingsBuilder.build()
-        let scanFilters = listOf(filterBuilder.build())
+        var allowDuplicates = false
+        if let isDuplicate = options?[CBCentralManagerScanOptionAllowDuplicatesKey] as? Bool {
+            allowDuplicates = isDuplicate
+        }
+        scanDelegate.reset(allowDuplicates: allowDuplicates)
 
-        scanner?.startScan(scanFilters, settings, scanDelegate)
+        scanning = true
+        scanner.startScan(scanFilters, settings, scanDelegate)
         logger.info("CBCentralManager.scanForPeripherals: Starting Scan")
     }
 
     public func stopScan() {
         guard hasPermission(android.Manifest.permission.BLUETOOTH_SCAN) else {
-            logger.error("CBCentralManager.scanForPeripherals: Missing BLUETOOTH_SCAN permission")
+            logger.error("CBCentralManager.stopScan: Missing BLUETOOTH_SCAN permission")
             return
         }
 
         logger.info("CentralManager.stopScan: Stopping Scan")
+        scanning = false
         scanner?.stopScan(scanDelegate)
     }
 
     @available(*, unavailable)
     open class func supports(_ features: CBCentralManager.Feature) -> Bool { fatalError() }
 
-    @available(*, unavailable)
-    open func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [CBPeripheral] { fatalError() }
+    /// Returns the peripherals with the given identifiers that this manager has seen, e.g. in an earlier scan.
+    ///
+    /// Unlike on iOS, an identifier is only known to this manager once its peripheral was discovered by it.
+    open func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [CBPeripheral] {
+        peripheralsLock.lock()
+        defer { peripheralsLock.unlock() }
+        var result: [CBPeripheral] = []
+        for peripheral in knownPeripherals.values {
+            if identifiers.contains(peripheral.identifier) {
+                result.append(peripheral)
+            }
+        }
+        return result
+    }
 
-    @available(*, unavailable)
-    open func retrieveConnectedPeripherals(withServices serviceUUIDs: [CBUUID]) -> [CBPeripheral] { fatalError() }
+    /// Returns the connected peripherals that this manager has seen. The services are only compared for peripherals
+    /// whose services have been discovered.
+    open func retrieveConnectedPeripherals(withServices serviceUUIDs: [CBUUID]) -> [CBPeripheral] {
+        peripheralsLock.lock()
+        defer { peripheralsLock.unlock() }
+        var result: [CBPeripheral] = []
+        for peripheral in knownPeripherals.values {
+            guard peripheral.state == CBPeripheralState.connected else {
+                continue
+            }
+            guard let services = peripheral.services else {
+                result.append(peripheral)
+                continue
+            }
+            var hasService = false
+            for service in services {
+                if serviceUUIDs.contains(service.uuid) {
+                    hasService = true
+                }
+            }
+            if hasService {
+                result.append(peripheral)
+            }
+        }
+        return result
+    }
 
     open func connect(_ peripheral: CBPeripheral, options: [String : Any]? = nil) {
         guard hasPermission(android.Manifest.permission.BLUETOOTH_CONNECT) else {
             logger.error("CBCentralManager.connect: Missing BLUETOOTH_CONNECT permission.")
             return
         }
-        guard let device = peripheral.device else {
-            logger.error("CBCentralManager.connect: Peripheral has no device.")
+
+        logger.log("CBCentralManager.connect: Connecting to \(peripheral.address)")
+        peripheral.connect(context: context)
+    }
+
+    /// Disconnects from the peripheral, or cancels a connection that is still being set up.
+    /// The delegate is informed through `centralManagerDidDisconnectPeripheral` once the connection is closed.
+    open func cancelPeripheralConnection(_ peripheral: CBPeripheral) {
+        guard hasPermission(android.Manifest.permission.BLUETOOTH_CONNECT) else {
+            logger.error("CBCentralManager.cancelPeripheralConnection: Missing BLUETOOTH_CONNECT permission.")
             return
         }
 
-        logger.log("CBCentralManager.connect: Connecting to \(peripheral.device)")
-        logger.log("CBCentralManager.connect: pendingGatts = \(pendingGatts)")
-        tryConnect(to: device)
-    }
-    open func cancelPeripheralConnection(_ peripheral: CBPeripheral) {
-        peripheral?.gatt.disconnect()
-        peripheral?.gatt.close()
+        peripheral.disconnect()
     }
 
     @available(*, unavailable)
@@ -150,36 +201,53 @@ open class CBCentralManager: CBManager {
 
     // MARK: NATIVE ANDROID AUXILIARY LOGIC
 
-    private struct BleScanCallback: ScanCallback {
+    private class BleScanCallback: ScanCallback {
         private let central: CBCentralManager
-        var delegate: CBCentralManagerDelegate? {
-            didSet {
-                delegate?.centralManagerDidUpdateState(central)
-            }
-        }
+        private let lock = NSLock()
+        private var allowDuplicates = false
+        private var reported: Set<String> = []
 
         init(central: CBCentralManager) {
             self.central = central
+        }
+
+        /// Starts over for a new scan.
+        func reset(allowDuplicates: Bool) {
+            lock.lock()
+            self.allowDuplicates = allowDuplicates
+            reported = []
+            lock.unlock()
+        }
+
+        /// CoreBluetooth reports each peripheral once per scan unless duplicates were asked for
+        private func shouldReport(_ address: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if allowDuplicates {
+                return true
+            }
+            if reported.contains(address) {
+                return false
+            }
+            reported.insert(address)
+            return true
         }
 
         override func onScanResult(callbackType: Int, result: ScanResult) {
             super.onScanResult(callbackType, result)
             logger.debug("BleScanCallback.onScanResult: \(result.device.name) - \(result.device.address)")
 
-            delegate?.centralManager(central: central, didDiscover: result.toPeripheral(), advertisementData: result.advertisementData, rssi: NSNumber(value: result.rssi))
-        }
-
-        @available(*, unavailable)
-        override func onBatchScanResults(results: List<ScanResult>) {
-            super.onBatchScanResults(results)
-            for result in results {
-                logger.debug("BleScanCallback.onBatchScanResults: \(result.device.name) - \(result.device.address)")
+            guard shouldReport(result.device.address) else {
+                return
             }
+            let peripheral = central.peripheral(for: result.device, name: result.scanRecord?.deviceName)
+            central.delegate?.centralManager(central, peripheral, result.advertisementData, NSNumber(value: result.rssi))
         }
 
         override func onScanFailed(errorCode: Int) {
             super.onScanFailed(errorCode)
             logger.warning("BleScanCallback.onScanFailed: Scan failed with error: \(errorCode)")
+            central.scanDidFail(errorCode)
         }
     }
 
@@ -221,9 +289,34 @@ open class CBCentralManager: CBManager {
 
 // MARK: Private functions
 extension CBCentralManager {
-    func tryConnect(to device: BluetoothDevice) {
-        logger.log("CBCentralManager.connect: connecting!")
-        pendingGatts = device.connectGatt(context, false, gattDelegate, BluetoothDevice.TRANSPORT_LE)
+    /// The peripheral for `device`, which is the same object for every scan result of the same device.
+    func peripheral(for device: BluetoothDevice, name: String?) -> CBPeripheral {
+        peripheralsLock.lock()
+        defer { peripheralsLock.unlock() }
+        if let known = knownPeripherals[device.address] {
+            known.updateName(name)
+            return known
+        }
+        let created = CBPeripheral(device: device, name: name, central: self)
+        knownPeripherals[device.address] = created
+        return created
+    }
+
+    func scanDidFail(_ errorCode: Int) {
+        scanning = false
+        scanFailedHandler?(errorCode)
+    }
+
+    /// Android drops the connection when a device finishes bonding during connect, so connect again.
+    func reconnectBondedDevice(_ device: BluetoothDevice) {
+        peripheralsLock.lock()
+        let known = knownPeripherals[device.address]
+        peripheralsLock.unlock()
+        guard let peripheral = known, peripheral.state == CBPeripheralState.disconnected, !peripheral.disconnectRequested else {
+            return
+        }
+        logger.log("CBCentralManager: reconnecting bonded device")
+        peripheral.connect(context: context)
     }
 }
 

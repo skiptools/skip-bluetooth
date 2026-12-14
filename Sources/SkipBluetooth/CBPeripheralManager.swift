@@ -1,5 +1,4 @@
 // Copyright 2023–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 
@@ -327,7 +326,7 @@ public class CBPeripheralManager: CBManager {
         }
 
         override func onExecuteWrite(device: BluetoothDevice?, requestId: Int, execute: Bool) {
-            guard execute else {
+            guard execute, let device = device else {
                 return
             }
 

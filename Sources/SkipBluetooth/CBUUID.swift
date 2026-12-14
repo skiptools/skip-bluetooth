@@ -1,5 +1,4 @@
 // Copyright 2025–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 
@@ -21,12 +20,17 @@ open class CBUUID {
 
     @available(*, unavailable)
     open var data: Data { fatalError() }
+    /// The string for the UUID. As on iOS, a UUID that is derived from the Bluetooth SIG base UUID
+    /// is returned in its short 16-bit or 32-bit form (e.g. `"180D"`).
     open var uuidString: String {
-        uuid.uuidString
+        shortenBluetoothUUIDString(uuid.uuidString)
     }
 
+    /// Creates a UUID from a 16-bit (`"180D"`), 32-bit (`"0000180D"`) or 128-bit UUID string.
     public init(string theString: String) {
-        if let uuid = UUID(uuidString: theString) {
+        if let expanded = expandBluetoothUUIDString(theString), let uuid = UUID(uuidString: expanded) {
+            self.uuid = uuid
+        } else if let uuid = UUID(uuidString: theString) {
             self.uuid = uuid
         } else {
             self.uuid = UUID()

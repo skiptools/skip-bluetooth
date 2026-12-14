@@ -1,5 +1,4 @@
 // Copyright 2023–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import OSLog
@@ -18,7 +17,8 @@ let logger: Logger = Logger(subsystem: "skip.bluetooth", category: "SkipBluetoot
 #if SKIP
 open class CBService {
     fileprivate let service: BluetoothGattService
-    private private(set) var characteristicFilter: [CBUUID]? = []
+    private var characteristicFilter: [CBUUID]? = []
+    private let store: CharacteristicStore
 
     @available(*, unavailable)
     weak open var peripheral: CBPeripheral? { fatalError() }
@@ -39,12 +39,12 @@ open class CBService {
             var result: [CBCharacteristic] = []
 
             guard characteristicFilter != nil else {
-                return Array(service.characteristics.map { CBCharacteristic(platformValue: $0) })
+                return Array(service.characteristics.map { store.characteristic(for: $0) })
             }
 
             for uuid in characteristicFilter! {
                 if let toAdd = service.getCharacteristic(uuid.kotlin()) {
-                    result.append(CBCharacteristic(toAdd))
+                    result.append(store.characteristic(for: toAdd))
                 }
             }
             return result
@@ -53,10 +53,12 @@ open class CBService {
 
     internal init(type UUID: CBUUID, primary isPrimary: Bool) {
         service = BluetoothGattService(UUID.kotlin(), isPrimary ? BluetoothGattService.SERVICE_TYPE_PRIMARY : BluetoothGattService.SERVICE_TYPE_SECONDARY)
+        store = CharacteristicStore()
     }
 
-    internal init(_ service: BluetoothGattService) {
+    internal init(_ service: BluetoothGattService, store: CharacteristicStore) {
         self.service = service
+        self.store = store
     }
 
     /// Adds a characteristic filter
@@ -101,12 +103,6 @@ open class CBMutableService: CBService {
     }
 }
 
-
-extension BluetoothGattService {
-    func toService() -> CBService {
-        CBService(self)
-    }
-}
 
 #endif
 #endif
