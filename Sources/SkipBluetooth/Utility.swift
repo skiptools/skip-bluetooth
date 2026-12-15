@@ -102,13 +102,22 @@ internal class BleGattCallback: BluetoothGattCallback {
         case BluetoothProfile.STATE_CONNECTING:
             peripheral.updateState(CBPeripheralState.connecting)
         case BluetoothProfile.STATE_DISCONNECTING:
-            peripheral.updateState(CBPeripheralState.disconnecting)
+            // Keep a failed attempt distinguishable from a lost link until STATE_DISCONNECTED.
+            if peripheral.state == CBPeripheralState.connected {
+                peripheral.updateState(CBPeripheralState.disconnecting)
+            }
         default:
             break
         }
     }
 
     // MARK: CBPeripheralDelegate equivalent functions
+    override func onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+        guard let peripheral = peripheral, peripheral.gatt === gatt else { return }
+        // Even a failed exchange allows discovery with the current MTU.
+        peripheral.operations.operationDidFinish(isMTU: true)
+    }
+
     override func onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
         guard let peripheral = peripheral else {
             logger.warning("BleGattCallback.onServicesDiscovered: Improper API usage -- peripheral must be set")

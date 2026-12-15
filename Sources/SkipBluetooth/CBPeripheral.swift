@@ -30,10 +30,6 @@ extension ScanResult {
     ///         - `kCBAdvDataOverflowServiceUUIDs`
     ///         - `kCBAdvDataSolicitedServiceUUIDs`
     ///
-    /// The following are unimplemented:
-    /// - `CBAdvertisementDataManufacturerDataKey`
-    /// - `CBAdvertisementDataIsConnectable`
-    ///
     /// - Returns: The `advertisementData`
     private func parseAdvertisementData() -> [String: Any] {
         let advertisementData: [String: Any] = [:]
@@ -51,10 +47,49 @@ extension ScanResult {
             advertisementData[CBAdvertisementDataServiceUUIDsKey] = uuids.map { $0.uuid }
         }
 
+        // A malformed field can make Android discard even valid fields in the
+        // same record. Only fill in missing values, keeping the native UUID type.
+        if (advertisementData[CBAdvertisementDataServiceUUIDsKey] == nil
+            || advertisementData[CBAdvertisementDataLocalNameKey] == nil),
+           let raw = scanRecord?.bytes {
+            let recovered = RecoveredAdvertisement(Data(platformValue: raw))
+            if advertisementData[CBAdvertisementDataServiceUUIDsKey] == nil, !recovered.services.isEmpty {
+                advertisementData[CBAdvertisementDataServiceUUIDsKey] = recovered.services.map { $0.kotlin() }
+            }
+            if advertisementData[CBAdvertisementDataLocalNameKey] == nil, let name = recovered.name {
+                advertisementData[CBAdvertisementDataLocalNameKey] = name
+            }
+        }
+
         advertisementData[CBAdvertisementDataIsConnectable] = isConnectable
 
-        // TODO: CBAdvertisementDataServiceDataKey
-        // TODO: CBAdvertisementDataManufacturerDataKey
+        // Service data: ScanRecord provides Map<ParcelUuid, ByteArray>; CoreBluetooth
+        // exposes [CBUUID: Data]. The key is only set when data is present, matching
+        // iOS where the key is absent rather than holding an empty dictionary.
+        if let serviceData = scanRecord?.serviceData, !serviceData.isEmpty() {
+            var converted: [CBUUID: Data] = [:]
+            for entry in serviceData.entries {
+                converted[CBUUID(nsuuid: UUID(platformValue: entry.key.uuid))] = Data(platformValue: entry.value)
+            }
+            advertisementData[CBAdvertisementDataServiceDataKey] = converted
+        }
+
+        // Manufacturer data: ScanRecord provides SparseArray<company ID, payload>,
+        // while CoreBluetooth exposes a single Data of the 2-byte little-endian
+        // company ID followed by the payload. Advertisements carrying several
+        // company IDs are outside the common case; we surface the first entry to
+        // match the single Data value CoreBluetooth provides.
+        if let manufacturerData = scanRecord?.manufacturerSpecificData, manufacturerData.size() > 0 {
+            let companyId = manufacturerData.keyAt(0)
+            let payload = manufacturerData.valueAt(0)
+            var bytes: [UInt8] = []
+            bytes.append(UInt8(companyId & 0xFF))
+            bytes.append(UInt8((companyId >> 8) & 0xFF))
+            for b in payload {
+                bytes.append(UInt8(Int(b) & 0xFF))
+            }
+            advertisementData[CBAdvertisementDataManufacturerDataKey] = Data(bytes)
+        }
 
         return advertisementData
     }
@@ -143,6 +178,11 @@ open class CBPeripheral: CBPeer {
             return
         }
 
+        // The default ATT MTU (23) truncates larger notifications. Serialize
+        // negotiation with discovery, continuing at the default MTU on refusal.
+        operations.requestMTUIfNeeded {
+            return self.gatt?.requestMtu(517) ?? false
+        }
         logger.debug("CBPeripheral.discoverServices: discovering services...")
         operations.enqueue(start: {
             self.gattCallback.serviceFilter = serviceUUIDs

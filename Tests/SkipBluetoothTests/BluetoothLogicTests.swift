@@ -112,4 +112,57 @@ final class BluetoothLogicTests: XCTestCase {
         queue.enqueue(start: { started.append(3); return true }, didFailToStart: { })
         XCTAssertEqual([1, 3], started)
     }
+
+    private func packet(_ bytes: [Int]) -> Data {
+        let values: [UInt8] = bytes.map { UInt8($0) }
+        return Data(values)
+    }
+
+    func testRecoverFieldsAcrossMalformedManufacturerData() {
+        let raw = packet([4, 9, 65, 66, 67, 2, 255, 0, 5, 3, 238, 0, 13, 24, 2, 8, 88])
+        let recovered = RecoveredAdvertisement(raw)
+        XCTAssertEqual("ABC", recovered.name)
+        XCTAssertEqual(2, recovered.services.count)
+        XCTAssertEqual("000000EE-0000-1000-8000-00805F9B34FB", recovered.services.first?.uuidString.uppercased())
+        XCTAssertEqual("0000180D-0000-1000-8000-00805F9B34FB", recovered.services.last?.uuidString.uppercased())
+    }
+
+    func testIgnoreTruncationPaddingAndIncompleteUUIDs() {
+        XCTAssertNil(RecoveredAdvertisement(packet([5, 9, 65])).name)
+        XCTAssertNil(RecoveredAdvertisement(packet([0, 2, 9, 65])).name)
+        XCTAssertTrue(RecoveredAdvertisement(packet([2, 2, 255])).services.isEmpty)
+        XCTAssertEqual("A", RecoveredAdvertisement(packet([2, 8, 65, 255])).name)
+    }
+
+    func testMTUExchangeOnlyReleasesItsOwnOperation() {
+        let queue = GattOperationQueue()
+        var started: [Int] = []
+        queue.enqueue(start: { started.append(1); return true }, didFailToStart: { })
+        queue.requestMTUIfNeeded { started.append(2); return true }
+        queue.enqueue(start: { started.append(3); return true }, didFailToStart: { })
+        queue.requestMTUIfNeeded { started.append(4); return true }
+        queue.enqueue(start: { started.append(5); return true }, didFailToStart: { })
+        queue.operationDidFinish(isMTU: true)
+        XCTAssertEqual([1], started)
+        queue.operationDidFinish()
+        XCTAssertEqual([1, 2], started)
+        queue.operationDidFinish(isMTU: true)
+        queue.operationDidFinish(isMTU: true)
+        XCTAssertEqual([1, 2, 3], started)
+        queue.operationDidFinish()
+        XCTAssertEqual([1, 2, 3, 5], started)
+    }
+
+    func testMTURefusalAndReconnect() {
+        let queue = GattOperationQueue()
+        var started: [Int] = []
+        queue.requestMTUIfNeeded { started.append(1); return false }
+        queue.enqueue(start: { started.append(2); return true }, didFailToStart: { })
+        queue.enqueue(start: { started.append(3); return true }, didFailToStart: { })
+        queue.operationDidFinish(isMTU: true)
+        XCTAssertEqual([1, 2], started)
+        queue.removeAll()
+        queue.requestMTUIfNeeded { started.append(4); return true }
+        XCTAssertEqual([1, 2, 4], started)
+    }
 }
