@@ -112,4 +112,36 @@ final class BluetoothLogicTests: XCTestCase {
         queue.enqueue(start: { started.append(3); return true }, didFailToStart: { })
         XCTAssertEqual([1, 3], started)
     }
+
+    func testMTUExchangeOnlyReleasesItsOwnOperation() {
+        let queue = GattOperationQueue()
+        var started: [Int] = []
+        queue.enqueue(start: { started.append(1); return true }, didFailToStart: { })
+        queue.requestMTUIfNeeded { started.append(2); return true }
+        queue.enqueue(start: { started.append(3); return true }, didFailToStart: { })
+        queue.requestMTUIfNeeded { started.append(4); return true }
+        queue.enqueue(start: { started.append(5); return true }, didFailToStart: { })
+        queue.operationDidFinish(isMTU: true)
+        XCTAssertEqual([1], started)
+        queue.operationDidFinish()
+        XCTAssertEqual([1, 2], started)
+        queue.operationDidFinish(isMTU: true)
+        queue.operationDidFinish(isMTU: true)
+        XCTAssertEqual([1, 2, 3], started)
+        queue.operationDidFinish()
+        XCTAssertEqual([1, 2, 3, 5], started)
+    }
+
+    func testMTURefusalAndReconnect() {
+        let queue = GattOperationQueue()
+        var started: [Int] = []
+        queue.requestMTUIfNeeded { started.append(1); return false }
+        queue.enqueue(start: { started.append(2); return true }, didFailToStart: { })
+        queue.enqueue(start: { started.append(3); return true }, didFailToStart: { })
+        queue.operationDidFinish(isMTU: true)
+        XCTAssertEqual([1, 2], started)
+        queue.removeAll()
+        queue.requestMTUIfNeeded { started.append(4); return true }
+        XCTAssertEqual([1, 2, 4], started)
+    }
 }

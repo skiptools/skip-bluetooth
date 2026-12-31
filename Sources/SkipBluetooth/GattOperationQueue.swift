@@ -9,6 +9,7 @@ import Foundation
 /// dropped. `CoreBluetooth` hides that, so `CBPeripheral` funnels every operation through one of these queues.
 final class GattOperationQueue {
     private struct Operation {
+        let isMTU: Bool
         /// Starts the operation, returning `false` if the system refused to start it.
         let start: () -> Bool
         /// Called instead of waiting for a completion callback when `start` returned `false`.
@@ -18,21 +19,40 @@ final class GattOperationQueue {
     private let lock = NSLock()
     private var pending: [Operation] = []
     private var isRunning = false
+    private var requestedMTU = false
+    private var waitingForMTU = false
 
     init() {
     }
 
     /// Enqueues an operation. It is started immediately when nothing else is in flight.
-    func enqueue(start: @escaping () -> Bool, didFailToStart: @escaping () -> Void) {
+    func enqueue(isMTU: Bool = false, start: @escaping () -> Bool, didFailToStart: @escaping () -> Void) {
         lock.lock()
-        pending.append(Operation(start: start, didFailToStart: didFailToStart))
+        if isMTU {
+            if requestedMTU {
+                lock.unlock()
+                return
+            }
+            requestedMTU = true
+        }
+        pending.append(Operation(isMTU: isMTU, start: start, didFailToStart: didFailToStart))
         lock.unlock()
         startNext()
     }
 
-    /// Marks the in-flight operation as finished (from its completion callback) and starts the next one.
-    func operationDidFinish() {
+    /// Only the first discovery on a connection needs an MTU exchange.
+    func requestMTUIfNeeded(_ request: @escaping () -> Bool) {
+        enqueue(isMTU: true, start: request, didFailToStart: { })
+    }
+
+    /// Ignore unsolicited MTU changes, including ones during a read or write.
+    func operationDidFinish(isMTU: Bool = false) {
         lock.lock()
+        if waitingForMTU != isMTU {
+            lock.unlock()
+            return
+        }
+        waitingForMTU = false
         isRunning = false
         lock.unlock()
         startNext()
@@ -42,6 +62,8 @@ final class GattOperationQueue {
     func removeAll() {
         lock.lock()
         pending.removeAll()
+        requestedMTU = false
+        waitingForMTU = false
         isRunning = false
         lock.unlock()
     }
@@ -54,6 +76,7 @@ final class GattOperationQueue {
                 return
             }
             let operation = pending.removeFirst()
+            waitingForMTU = operation.isMTU
             isRunning = true
             lock.unlock()
 
@@ -62,6 +85,7 @@ final class GattOperationQueue {
             }
 
             lock.lock()
+            waitingForMTU = false
             isRunning = false
             lock.unlock()
             operation.didFailToStart()

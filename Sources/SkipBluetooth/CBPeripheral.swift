@@ -143,6 +143,11 @@ open class CBPeripheral: CBPeer {
             return
         }
 
+        // The default ATT MTU (23) truncates larger notifications. Serialize
+        // negotiation with discovery, continuing at the default MTU on refusal.
+        operations.requestMTUIfNeeded {
+            return self.gatt?.requestMtu(517) ?? false
+        }
         logger.debug("CBPeripheral.discoverServices: discovering services...")
         operations.enqueue(start: {
             self.gattCallback.serviceFilter = serviceUUIDs

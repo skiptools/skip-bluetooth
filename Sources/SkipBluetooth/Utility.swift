@@ -109,6 +109,12 @@ internal class BleGattCallback: BluetoothGattCallback {
     }
 
     // MARK: CBPeripheralDelegate equivalent functions
+    override func onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+        guard let peripheral = peripheral, peripheral.gatt === gatt else { return }
+        // Even a failed exchange allows discovery with the current MTU.
+        peripheral.operations.operationDidFinish(isMTU: true)
+    }
+
     override func onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
         guard let peripheral = peripheral else {
             logger.warning("BleGattCallback.onServicesDiscovered: Improper API usage -- peripheral must be set")
