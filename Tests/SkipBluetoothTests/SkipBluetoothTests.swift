@@ -17,6 +17,15 @@ final class SkipBluetoothTests: XCTestCase {
         let testData = try JSONDecoder().decode(TestData.self, from: Data(contentsOf: resourceURL))
         XCTAssertEqual("SkipBluetooth", testData.testModuleName)
     }
+
+    #if SKIP
+    func testAutoConnectOption() throws {
+        XCTAssertFalse(CBCentralManager.isAutoConnectRequested(nil))
+        XCTAssertFalse(CBCentralManager.isAutoConnectRequested([:]))
+        XCTAssertFalse(CBCentralManager.isAutoConnectRequested([CBConnectPeripheralOptionEnableAutoReconnect: false]))
+        XCTAssertTrue(CBCentralManager.isAutoConnectRequested([CBConnectPeripheralOptionEnableAutoReconnect: true]))
+    }
+    #endif
 }
 
 struct TestData : Codable, Hashable {

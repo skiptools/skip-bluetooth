@@ -112,6 +112,9 @@ open class CBPeripheral: CBPeer {
     /// True from `cancelPeripheralConnection` until the connection is closed, to tell a requested disconnect from a lost one.
     internal var disconnectRequested = false
 
+    /// True when the connection was made with `autoConnect`, so the system reconnects it after the link is lost.
+    internal var autoConnect = false
+
     internal init(device: BluetoothDevice, name: String?, central: CBCentralManager) {
         gattCallback = BleGattCallback(central: central)
         super.init(macAddress: device.address)
@@ -143,14 +146,15 @@ open class CBPeripheral: CBPeer {
     }
 
     /// Starts the GATT connection. Does nothing when the peripheral is already connecting or connected.
-    internal func connect(context: Context) {
+    internal func connect(context: Context, autoConnect: Bool = false) {
         guard state == CBPeripheralState.disconnected else {
             logger.debug("CBPeripheral.connect: Already connecting or connected")
             return
         }
         disconnectRequested = false
+        self.autoConnect = autoConnect
         state = CBPeripheralState.connecting
-        gatt = device?.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        gatt = device?.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
     /// Requests a disconnect. The connection is closed, and the delegate informed, once the system reports it.

@@ -234,3 +234,20 @@ The general flow for contributing to this and any other Skip package is:
 4. Push your changes to your fork and ensure the CI checks all pass in the Actions tab
 5. Add your name to the Skip [Contributor Agreement](https://github.com/skiptools/clabot-config)
 6. Open a Pull Request from your fork with a description of your changes
+
+## Background operation on Android
+
+iOS can wake a suspended app to deliver BLE notifications. Android cannot: once the app process is stopped, no
+callbacks are delivered, and `SkipBluetooth` does not add services, permissions or manifest entries on its own.
+
+To keep receiving notifications while the app is in the background on Android:
+
+1. Keep the process alive with your own foreground service (for example one declared with
+   `foregroundServiceType="connectedDevice"`), or a `CompanionDeviceService`, in your app's `AndroidManifest.xml`.
+   Hold on to your `CBCentralManager` and connected `CBPeripheral` instances for as long as that service runs.
+2. Pass `CBConnectPeripheralOptionEnableAutoReconnect: true` to `connect(_:options:)`. On Android this sets the
+   `autoConnect` flag of `connectGatt`, so the system reconnects the peripheral whenever it comes back in range. While it does, the peripheral reports `connecting`; once it is connected again, services have to be discovered again.
+
+```swift
+central.connect(peripheral, options: [CBConnectPeripheralOptionEnableAutoReconnect: true])
+```
