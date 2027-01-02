@@ -62,9 +62,8 @@ extension ScanResult {
 
         // Manufacturer data: ScanRecord provides SparseArray<company ID, payload>,
         // while CoreBluetooth exposes a single Data of the 2-byte little-endian
-        // company ID followed by the payload. Advertisements carrying several
-        // company IDs are outside the common case; we surface the first entry to
-        // match the single Data value CoreBluetooth provides.
+        // company ID followed by the payload. SparseArray sorts by key, so
+        // when several IDs are present we use the lowest company ID.
         if let manufacturerData = scanRecord?.manufacturerSpecificData, manufacturerData.size() > 0 {
             let companyId = manufacturerData.keyAt(0)
             let payload = manufacturerData.valueAt(0)
