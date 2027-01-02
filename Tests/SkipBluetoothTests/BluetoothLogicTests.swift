@@ -49,6 +49,35 @@ final class BluetoothLogicTests: XCTestCase {
         XCTAssertEqual("CE060030-43E5-11E4-916C-0800200C9A66", custom.uuidString)
     }
 
+    // MARK: Advertisement recovery
+
+    private func packet(_ bytes: [Int]) -> Data {
+        let values: [UInt8] = bytes.map { UInt8($0) }
+        return Data(values)
+    }
+
+    func testRecoverFieldsAcrossMalformedManufacturerData() {
+        let raw = packet([4, 9, 65, 66, 67, 2, 255, 0, 5, 3, 238, 0, 13, 24, 2, 8, 88])
+        let recovered = RecoveredAdvertisement(raw)
+        XCTAssertEqual("ABC", recovered.name)
+        XCTAssertEqual(2, recovered.services.count)
+        XCTAssertEqual("000000EE-0000-1000-8000-00805F9B34FB", recovered.services.first?.uuidString.uppercased())
+        XCTAssertEqual("0000180D-0000-1000-8000-00805F9B34FB", recovered.services.last?.uuidString.uppercased())
+    }
+
+    func testRepeatedServicesAcrossAdvertisementAndScanResponseKeepFirstSeenOrder() {
+        let raw = packet([5, 2, 238, 0, 13, 24, 7, 3, 13, 24, 15, 24, 238, 0])
+        let services = RecoveredAdvertisement(raw).services
+        XCTAssertEqual(["00EE", "180D", "180F"], services.map { shortenBluetoothUUIDString($0.uuidString) })
+    }
+
+    func testIgnoreTruncationPaddingAndIncompleteUUIDs() {
+        XCTAssertNil(RecoveredAdvertisement(packet([5, 9, 65])).name)
+        XCTAssertNil(RecoveredAdvertisement(packet([0, 2, 9, 65])).name)
+        XCTAssertTrue(RecoveredAdvertisement(packet([2, 2, 255])).services.isEmpty)
+        XCTAssertEqual("A", RecoveredAdvertisement(packet([2, 8, 65, 255])).name)
+    }
+
     // MARK: Operation queue
 
     func testQueueStartsFirstOperationImmediately() throws {

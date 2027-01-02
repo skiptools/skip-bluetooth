@@ -51,6 +51,20 @@ extension ScanResult {
             advertisementData[CBAdvertisementDataServiceUUIDsKey] = uuids.map { $0.uuid }
         }
 
+        // A malformed field can make Android discard even valid fields in the
+        // same record. Only fill in missing values, keeping the native UUID type.
+        if (advertisementData[CBAdvertisementDataServiceUUIDsKey] == nil
+            || advertisementData[CBAdvertisementDataLocalNameKey] == nil),
+           let raw = scanRecord?.bytes {
+            let recovered = RecoveredAdvertisement(Data(platformValue: raw))
+            if advertisementData[CBAdvertisementDataServiceUUIDsKey] == nil, !recovered.services.isEmpty {
+                advertisementData[CBAdvertisementDataServiceUUIDsKey] = recovered.services.map { $0.kotlin() }
+            }
+            if advertisementData[CBAdvertisementDataLocalNameKey] == nil, let name = recovered.name {
+                advertisementData[CBAdvertisementDataLocalNameKey] = name
+            }
+        }
+
         advertisementData[CBAdvertisementDataIsConnectable] = isConnectable
 
         // TODO: CBAdvertisementDataServiceDataKey
