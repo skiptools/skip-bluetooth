@@ -16,44 +16,51 @@ final class GattOperationQueue {
         let didFailToStart: () -> Void
     }
 
+    // Identify the in-flight operation without retaining its start closure.
+    private final class InFlight {
+        let isMTU: Bool
+        init(isMTU: Bool) { self.isMTU = isMTU }
+    }
+
     private let lock = NSLock()
     private var pending: [Operation] = []
-    private var isRunning = false
+    private var running: InFlight?
     private var requestedMTU = false
-    private var waitingForMTU = false
+    private let scheduleMTUTimeout: (@escaping () -> Void) -> Void
 
-    init() {
+    init(scheduleMTUTimeout: @escaping (@escaping () -> Void) -> Void = { finish in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { finish() }
+    }) {
+        self.scheduleMTUTimeout = scheduleMTUTimeout
     }
 
     /// Enqueues an operation. It is started immediately when nothing else is in flight.
     func enqueue(isMTU: Bool = false, start: @escaping () -> Bool, didFailToStart: @escaping () -> Void) {
         lock.lock()
-        if isMTU {
-            if requestedMTU {
-                lock.unlock()
-                return
-            }
-            requestedMTU = true
-        }
         pending.append(Operation(isMTU: isMTU, start: start, didFailToStart: didFailToStart))
         lock.unlock()
         startNext()
     }
 
-    /// Only the first discovery on a connection needs an MTU exchange.
+    /// Retry on the next discovery if Android refused to start the exchange.
     func requestMTUIfNeeded(_ request: @escaping () -> Bool) {
         enqueue(isMTU: true, start: request, didFailToStart: { })
     }
 
     /// Ignore unsolicited MTU changes, including ones during a read or write.
     func operationDidFinish(isMTU: Bool = false) {
+        finish(isMTU: isMTU, expected: nil)
+    }
+
+    private func finish(isMTU: Bool, expected: InFlight?) {
         lock.lock()
-        if waitingForMTU != isMTU {
+        guard let current = running, current.isMTU == isMTU, expected == nil || current === expected else {
             lock.unlock()
             return
         }
-        waitingForMTU = false
-        isRunning = false
+        // The callback may race the return from requestMtu.
+        if isMTU { requestedMTU = true }
+        running = nil
         lock.unlock()
         startNext()
     }
@@ -63,30 +70,46 @@ final class GattOperationQueue {
         lock.lock()
         pending.removeAll()
         requestedMTU = false
-        waitingForMTU = false
-        isRunning = false
+        running = nil
         lock.unlock()
     }
 
     private func startNext() {
         while true {
             lock.lock()
-            if isRunning || pending.isEmpty {
+            if running != nil || pending.isEmpty {
                 lock.unlock()
                 return
             }
             let operation = pending.removeFirst()
-            waitingForMTU = operation.isMTU
-            isRunning = true
+            if operation.isMTU && requestedMTU {
+                lock.unlock()
+                continue
+            }
+            let current = InFlight(isMTU: operation.isMTU)
+            running = current
             lock.unlock()
 
-            if operation.start() {
+            let started = operation.start()
+            lock.lock()
+            guard running === current else {
+                // A synchronous completion or disconnect already advanced the queue.
+                lock.unlock()
                 return
             }
-
-            lock.lock()
-            waitingForMTU = false
-            isRunning = false
+            if started {
+                if operation.isMTU { requestedMTU = true }
+                lock.unlock()
+                if operation.isMTU {
+                    // Some stacks never call onMtuChanged. A stale timer must
+                    // not release another operation, even after a reconnect.
+                    scheduleMTUTimeout { [weak self] in
+                        self?.finish(isMTU: true, expected: current)
+                    }
+                }
+                return
+            }
+            running = nil
             lock.unlock()
             operation.didFailToStart()
         }

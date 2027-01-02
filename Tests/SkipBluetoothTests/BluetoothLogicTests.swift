@@ -144,4 +144,53 @@ final class BluetoothLogicTests: XCTestCase {
         queue.requestMTUIfNeeded { started.append(4); return true }
         XCTAssertEqual([1, 2, 4], started)
     }
+
+    func testRefusedMTUCanBeRetriedByQueuedDiscovery() {
+        var timers: [() -> Void] = []
+        let queue = GattOperationQueue(scheduleMTUTimeout: { timers.append($0) })
+        var started: [Int] = []
+        queue.enqueue(start: { true }, didFailToStart: { })
+        queue.requestMTUIfNeeded { started.append(1); return false }
+        queue.enqueue(start: { started.append(2); return true }, didFailToStart: { })
+        queue.requestMTUIfNeeded { started.append(3); return true }
+        queue.operationDidFinish()
+        XCTAssertEqual([1, 2], started)
+        XCTAssertTrue(timers.isEmpty)
+        queue.operationDidFinish()
+        XCTAssertEqual([1, 2, 3], started)
+        XCTAssertEqual(1, timers.count)
+    }
+
+    func testMissingMTUCallbackReleasesDiscoveryAndLateCallbackDoesNotFinishIt() throws {
+        var timers: [() -> Void] = []
+        let queue = GattOperationQueue(scheduleMTUTimeout: { timers.append($0) })
+        var started: [Int] = []
+        queue.requestMTUIfNeeded { true }
+        queue.enqueue(start: { started.append(1); return true }, didFailToStart: { })
+        queue.requestMTUIfNeeded { started.append(2); return true }
+        queue.enqueue(start: { started.append(3); return true }, didFailToStart: { })
+        XCTAssertTrue(started.isEmpty)
+        let timeout = try XCTUnwrap(timers.first)
+        timeout()
+        XCTAssertEqual([1], started)
+        queue.operationDidFinish(isMTU: true)
+        XCTAssertEqual([1], started)
+        queue.operationDidFinish()
+        XCTAssertEqual([1, 3], started)
+    }
+
+    func testOldMTUTimeoutCannotReleaseNewConnection() throws {
+        var timers: [() -> Void] = []
+        let queue = GattOperationQueue(scheduleMTUTimeout: { timers.append($0) })
+        var discovered = false
+        queue.requestMTUIfNeeded { true }
+        let previousTimeout = try XCTUnwrap(timers.first)
+        queue.removeAll()
+        queue.requestMTUIfNeeded { true }
+        queue.enqueue(start: { discovered = true; return true }, didFailToStart: { })
+        previousTimeout()
+        XCTAssertFalse(discovered)
+        queue.operationDidFinish(isMTU: true)
+        XCTAssertTrue(discovered)
+    }
 }
