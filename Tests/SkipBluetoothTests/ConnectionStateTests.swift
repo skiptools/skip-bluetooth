@@ -34,6 +34,36 @@ final class ConnectionStateTests: XCTestCase {
         try checkDisconnect(connected: false, requested: true)
     }
 
+    func testAutoConnectKeepsLostLinkOpenForReconnect() throws {
+        guard isRobolectric else { return }
+        let central = CBCentralManager()
+        let delegate = Delegate()
+        central.delegate = delegate
+        let adapter = try XCTUnwrap(central.adapter)
+        let device = adapter.getRemoteDevice("02:11:22:33:44:56")
+        let peer = CBPeripheral(device: device, name: nil, central: central)
+        peer.connect(context: central.context, autoConnect: true)
+        let gatt = try XCTUnwrap(peer.gatt)
+        peer.gattCallback.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_CONNECTED)
+        XCTAssertEqual(CBPeripheralState.connected, peer.state)
+
+        // The link is lost: the GATT object stays open so the system can reconnect it.
+        peer.gattCallback.onConnectionStateChange(gatt, 8, BluetoothProfile.STATE_DISCONNECTED)
+        XCTAssertEqual(CBPeripheralState.connecting, peer.state)
+        XCTAssertNotNil(peer.gatt)
+        XCTAssertEqual(1, delegate.lostLinks)
+
+        // The system reconnects.
+        peer.gattCallback.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_CONNECTED)
+        XCTAssertEqual(CBPeripheralState.connected, peer.state)
+
+        // A requested disconnect still releases the connection.
+        peer.disconnectRequested = true
+        peer.gattCallback.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_DISCONNECTED)
+        XCTAssertEqual(CBPeripheralState.disconnected, peer.state)
+        XCTAssertNil(peer.gatt)
+    }
+
     private func checkDisconnect(connected: Bool, requested: Bool) throws {
         // Never attempt to connect to the synthetic address on a real device.
         guard isRobolectric else { return }

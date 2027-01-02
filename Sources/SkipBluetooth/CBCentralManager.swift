@@ -182,7 +182,15 @@ open class CBCentralManager: CBManager {
         }
 
         logger.log("CBCentralManager.connect: Connecting to \(peripheral.address)")
-        peripheral.connect(context: context)
+        peripheral.connect(context: context, autoConnect: CBCentralManager.isAutoConnectRequested(options))
+    }
+
+    /// Whether the connect options ask for the system to keep (re)connecting to the peripheral on its own.
+    ///
+    /// On Android this maps `CBConnectPeripheralOptionEnableAutoReconnect` to the `autoConnect` flag of
+    /// `BluetoothDevice.connectGatt`, which lets the Bluetooth stack connect whenever the device becomes available.
+    internal static func isAutoConnectRequested(_ options: [String : Any]?) -> Bool {
+        return (options?[CBConnectPeripheralOptionEnableAutoReconnect] as? Bool) ?? false
     }
 
     /// Disconnects from the peripheral, or cancels a connection that is still being set up.

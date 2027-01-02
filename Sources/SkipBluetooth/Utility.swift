@@ -80,6 +80,19 @@ internal class BleGattCallback: BluetoothGattCallback {
         case BluetoothProfile.STATE_DISCONNECTED:
             let wasConnecting = peripheral.state == CBPeripheralState.connecting
             let wasRequested = peripheral.disconnectRequested
+            let wasConnectedBefore = peripheral.state == CBPeripheralState.connected || peripheral.state == CBPeripheralState.disconnecting
+
+            if peripheral.autoConnect && wasConnectedBefore && !wasRequested {
+                // The system reconnects an `autoConnect` link by itself, but only while the `BluetoothGatt` stays open.
+                // Whatever was queued or discovered belongs to the lost link, so drop it and wait for the reconnect.
+                peripheral.operations.removeAll()
+                peripheral.updateState(CBPeripheralState.connecting)
+                services = nil
+                characteristics.removeAll()
+                let failure: Error? = status == BluetoothGatt.GATT_SUCCESS ? nil : error(status, "Peripheral disconnected. Status: \(status)")
+                central.delegate?.centralManagerDidDisconnectPeripheral(central, peripheral, failure)
+                return
+            }
 
             // Release the connection: without closing the `BluetoothGatt` Android leaks it and
             // eventually refuses new connections. Whatever was queued can never complete now.
