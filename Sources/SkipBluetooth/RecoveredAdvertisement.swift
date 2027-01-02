@@ -19,8 +19,8 @@ struct RecoveredAdvertisement {
             if type == 0x02 || type == 0x03 {
                 while index + 1 < end {
                     let code = Int(bytes[index]) | (Int(bytes[index + 1]) << 8)
-                    let full = String(format: "0000%04X", code) + bluetoothBaseUUIDSuffix
-                    if let uuid = UUID(uuidString: full) {
+                    if let full = expandBluetoothUUIDString(String(format: "%04X", code)),
+                       let uuid = UUID(uuidString: full), !services.contains(uuid) {
                         services.append(uuid)
                     }
                     index += 2

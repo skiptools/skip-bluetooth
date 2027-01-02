@@ -65,6 +65,12 @@ final class BluetoothLogicTests: XCTestCase {
         XCTAssertEqual("0000180D-0000-1000-8000-00805F9B34FB", recovered.services.last?.uuidString.uppercased())
     }
 
+    func testRepeatedServicesAcrossAdvertisementAndScanResponseKeepFirstSeenOrder() {
+        let raw = packet([5, 2, 238, 0, 13, 24, 7, 3, 13, 24, 15, 24, 238, 0])
+        let services = RecoveredAdvertisement(raw).services
+        XCTAssertEqual(["00EE", "180D", "180F"], services.map { shortenBluetoothUUIDString($0.uuidString) })
+    }
+
     func testIgnoreTruncationPaddingAndIncompleteUUIDs() {
         XCTAssertNil(RecoveredAdvertisement(packet([5, 9, 65])).name)
         XCTAssertNil(RecoveredAdvertisement(packet([0, 2, 9, 65])).name)
