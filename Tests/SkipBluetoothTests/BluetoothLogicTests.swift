@@ -44,6 +44,14 @@ final class BluetoothLogicTests: XCTestCase {
         XCTAssertNotEqual(heartRate, CBUUID(string: "180F"))
     }
 
+    func testServiceDataLookupWithEquivalentUUID() {
+        let full = CBUUID(string: "0000180D-0000-1000-8000-00805F9B34FB")
+        let payload = Data([UInt8(42)])
+        let serviceData = [full: payload]
+        XCTAssertEqual(payload, serviceData[CBUUID(string: "180D")])
+        XCTAssertNil(serviceData[CBUUID(string: "180F")])
+    }
+
     func testCBUUIDFromFullString() throws {
         let custom = CBUUID(string: "CE060030-43E5-11E4-916C-0800200C9A66")
         XCTAssertEqual("CE060030-43E5-11E4-916C-0800200C9A66", custom.uuidString)
