@@ -102,7 +102,10 @@ internal class BleGattCallback: BluetoothGattCallback {
         case BluetoothProfile.STATE_CONNECTING:
             peripheral.updateState(CBPeripheralState.connecting)
         case BluetoothProfile.STATE_DISCONNECTING:
-            peripheral.updateState(CBPeripheralState.disconnecting)
+            // Keep a failed attempt distinguishable from a lost link until STATE_DISCONNECTED.
+            if peripheral.state == CBPeripheralState.connected {
+                peripheral.updateState(CBPeripheralState.disconnecting)
+            }
         default:
             break
         }
